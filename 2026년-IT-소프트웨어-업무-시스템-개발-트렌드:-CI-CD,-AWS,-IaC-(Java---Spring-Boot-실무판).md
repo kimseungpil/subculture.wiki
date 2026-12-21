@@ -1,4 +1,4 @@
-# 2026년 IT 소프트웨어 업무 시스템 개발 트렌드: CI/CD, AWS, IaC
+# 2026년 IT 소프트웨어 업무 시스템 개발 트렌드: CI/CD, AWS, IaC (Java / Spring Boot 실무판)
 
 2026년 기준 기업 업무 시스템 개발은 **AI 에이전트 통합, 이벤트 기반 서버리스, GitOps 및 코드형 인프라(IaC) 표준화**를 중심으로 재편되고 있습니다. 과거처럼 사람이 수동으로 서버를 세팅하거나 단순 빌드·배포만 자동화하는 단계를 넘어, AI가 생성한 코드와 인프라 변경 사항을 자동으로 검증·통제하는 운영 체계가 핵심입니다.
 
@@ -29,3 +29,115 @@
 
 * **운영 안전장치와 보안 스캔.** 상태 파일(`tfstate`)을 로컬에 두지 않고 S3 같은 원격 백엔드에 보관하며(OpenTofu는 S3 네이티브 State 잠금과 외부 키 암호화 지원), 비밀 값은 AWS Secrets Manager로 분리하고 `tflint`나 `checkov`로 배포 전 정적 검증을 수행합니다.
 * **GitOps와 AI 연동.** Git 저장소를 목표 상태의 단일 기준으로 삼아 실제 인프라를 계속 맞추는 **GitOps**가 보편화되었고, `hashicorp/terraform-mcp-server`처럼 AI 에이전트가 모듈 레지스트리와 워크스페이스에 직접 접근해 변경 계획을 검토하는 워크플로도 확산 중입니다.
+
+## 4. Java / Spring Boot 실무 템플릿
+
+### 4-1. GitHub Actions CI/CD 파이프라인 (Gradle + OIDC + Amazon ECR/ECS)
+
+장기 AWS 액세스 키 없이 OIDC로 임시 자격 증명을 발급받고, 테스트 검증 후 컨테이너 이미지를 빌드해 Amazon ECR 푸시 및 Amazon ECS 서비스를 갱신하는 기본 골격입니다.
+
+```yaml
+name: Spring Boot CI/CD (AWS OIDC + ECS)
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-northeast-1
+  ECR_REPOSITORY: order-service
+  ECS_CLUSTER: prod-app-cluster
+  ECS_SERVICE: order-service
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Test and Check Coverage
+        run: ./gradlew test jacocoTestCoverageVerification
+
+  deploy:
+    needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker push $REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+
+      - name: Trigger ECS rolling deployment
+        run: |
+          aws ecs update-service \
+            --cluster $ECS_CLUSTER \
+            --service $ECS_SERVICE \
+            --force-new-deployment
+```
+
+### 4-2. IaC 템플릿 (OpenTofu / Terraform 호환 HCL: S3 원격 백엔드 + ECR + Secrets Manager)
+
+상태 파일은 S3 원격 백엔드(네이티브 잠금 `use_lockfile = true` 및 암호화)에 저장하고, Spring Boot DB 접속 정보 등 민감 값은 Secrets Manager로 분리하는 최소 구성입니다.
+
+```hcl
+terraform {
+  required_version = ">= 1.10.0"
+
+  backend "s3" {
+    bucket       = "company-iac-state-prod"
+    key          = "spring/order-service/terraform.tfstate"
+    region       = "ap-northeast-1"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+
+provider "aws" {
+  region = "ap-northeast-1"
+}
+
+resource "aws_ecr_repository" "spring_app" {
+  name                 = "order-service"
+  image_tag_mutability = "IMMUTABLE"
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+}
+
+resource "aws_secretsmanager_secret" "spring_db" {
+  name = "prod/order-service/datasource"
+}
+```
